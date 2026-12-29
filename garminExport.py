@@ -12,6 +12,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
+from io import BytesIO
+from zipfile import BadZipFile, ZipFile
+
+from garmin_fit_sdk import Decoder, Stream
 
 
 BASE_URL = "https://personal.connectapi.garmin.com"
@@ -25,10 +29,10 @@ CSV_HEADERS = (
 API_KEY_FILE = "api_key.txt"
 
 
-def garmin_request(path, authorization, method="GET"):
+def garmin_request(path, authorization, method="GET", *, accept="*/*"):
     request = Request(
         BASE_URL + path,
-        headers={"Authorization": authorization, "Accept": "*/*"},
+        headers={"Authorization": authorization, "Accept": accept},
         method=method,
         data=b"" if method == "POST" else None,
     )
@@ -104,6 +108,52 @@ def write_csv(target, activities, local_zone):
         finally:
             temporary_path.unlink(missing_ok=True)
 
+def export_activity_details(target, activities, token, start, end):
+    authorization = f"Bearer {token}"
+    records = []
+
+    for _, summary in activities:
+        activity_id = summary["activityId"]
+        entry = {"summary": summary, "detail": None, "fit": {}, "errors": []}
+
+        try:
+            raw = garmin_request(
+                f"/activity-service/activity/{activity_id}", authorization
+            )
+            entry["detail"] = json.loads(raw)
+        except (OSError, ValueError) as error:
+            entry["errors"].append(f"Detail: {error}")
+
+        try:
+            archive = garmin_request(
+                f"/download-service/files/activity/{activity_id}",
+                authorization,
+                accept="application/zip, application/x-zip-compressed, application/octet-stream",
+            )
+            with ZipFile(BytesIO(archive)) as files:
+                for name in files.namelist():
+                    if name.lower().endswith(".fit"):
+                        stream = Stream.from_byte_array(bytearray(files.read(name)))
+                        messages, errors = Decoder(stream).read()
+                        entry["fit"][name] = messages
+                        entry["errors"].extend(f"{name}: {error}" for error in errors)
+
+            if not entry["fit"]:
+                entry["errors"].append("Originál neobsahuje soubor FIT.")
+        except (OSError, BadZipFile, ValueError) as error:
+            entry["errors"].append(f"FIT: {error}")
+
+        records.append(entry)
+
+    payload = {
+        "from_utc": start.isoformat(),
+        "to_utc": end.isoformat(),
+        "activities": records,
+    }
+    target.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n",
+        encoding="utf-8",
+    )
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -130,6 +180,9 @@ def main():
             raise ValueError("Garmin vrátil prázdný přístupový token.")
         activities = recent_activities(token, start, end)
         write_csv(target, activities, local_zone)
+        json_target = target.with_suffix(".json")
+        export_activity_details(json_target, activities, token, start, end)
+        print(f"JSON: {json_target.resolve()}")
     except HTTPError as error:
         if error.code in (401, 403):
             sys.exit(f"Garmin odmítl přístup (HTTP {error.code}). Ověř platnost API klíče.")
